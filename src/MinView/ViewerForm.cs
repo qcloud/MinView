@@ -114,6 +114,24 @@ internal sealed class ViewerForm : Form
 		Interval = 100
 	};
 
+	// Transition between images
+	private TransitionKind _transitionKind = TransitionKind.Crossfade;
+
+	private int _transitionMs = 260;
+
+	private GdiSurface _tFrom;
+
+	private GdiSurface _tTo;
+
+	private System.Diagnostics.Stopwatch _tClock;
+
+	private int _tDir = 1;
+
+	private readonly Timer _tTimer = new Timer
+	{
+		Interval = 10
+	};
+
 	private bool _mouseDown;
 
 	private bool _panning;
@@ -174,6 +192,23 @@ internal sealed class ViewerForm : Form
 		}
 		base.TopMost = ReadSetting("TopMost") == 1;
 		_enlargeSmall = ReadSetting("NoEnlarge") != 1;
+		_transitionKind = (TransitionKind)ReadSetting("Transition", (int)TransitionKind.Crossfade);
+		_transitionMs = ReadSetting("TransitionMs", 260);
+		_tTimer.Tick += delegate
+		{
+			if (viewerForm._tFrom == null)
+			{
+				viewerForm._tTimer.Stop();
+			}
+			else if (viewerForm._tClock.ElapsedMilliseconds >= viewerForm._transitionMs)
+			{
+				viewerForm.EndTransition();
+			}
+			else
+			{
+				viewerForm.Invalidate();
+			}
+		};
 		BuildMenu();
 		ContextMenuStrip = _menu;
 		_hqTimer.Tick += delegate
@@ -223,7 +258,7 @@ internal sealed class ViewerForm : Form
 		await ShowIndex(_index);
 	}
 
-	private async Task ShowIndex(int i)
+	private async Task ShowIndex(int i, int dir = 1)
 	{
 		int count = _files.Count;
 		if (count != 0)
@@ -237,10 +272,25 @@ internal sealed class ViewerForm : Form
 			LoadedImage current = loadedImage;
 			if (token == _loadToken && !base.IsDisposed)
 			{
+				// Snapshot of what's on screen now, to animate from.
+				GdiSurface from = null;
+				if (_transitionKind != TransitionKind.None && _current != null && base.IsHandleCreated && base.Visible
+					&& base.WindowState != FormWindowState.Minimized && base.ClientSize.Width > 0 && base.ClientSize.Height > 0)
+				{
+					EndTransition();
+					from = Snapshot();
+				}
 				SetCurrent(current);
 				LayoutForNewImage();
 				BuildScaledCopy();
-				Invalidate();
+				if (from != null)
+				{
+					StartTransition(from, dir);
+				}
+				else
+				{
+					Invalidate();
+				}
 				Prefetch();
 			}
 		}
@@ -248,12 +298,12 @@ internal sealed class ViewerForm : Form
 
 	private void Next()
 	{
-		_ = ShowIndex(_index + 1);
+		_ = ShowIndex(_index + 1, 1);
 	}
 
 	private void Previous()
 	{
-		_ = ShowIndex(_index - 1);
+		_ = ShowIndex(_index - 1, -1);
 	}
 
 	private void SetCurrent(LoadedImage img)
@@ -293,7 +343,14 @@ internal sealed class ViewerForm : Form
 	{
 		if (!_cache.TryGetValue(path, out var value))
 		{
-			value = Task.Run(() => ImageLoader.Load(path));
+			Size area = base.ClientSize;
+			bool enlarge = _enlargeSmall;
+			value = Task.Run(delegate
+			{
+				LoadedImage loaded = ImageLoader.Load(path);
+				loaded.PrepareFitCopy(area, enlarge); // ready-made, so showing it is instant
+				return loaded;
+			});
 			_cache[path] = value;
 		}
 		return value;
@@ -414,6 +471,7 @@ internal sealed class ViewerForm : Form
 
 	private void SizeWindowToImage()
 	{
+		EndTransition();
 		if (Img != null)
 		{
 			if (_fullScreen)
@@ -474,6 +532,7 @@ internal sealed class ViewerForm : Form
 
 	private void ZoomAt(float newZoom, Point anchor)
 	{
+		EndTransition();
 		if (Img != null)
 		{
 			newZoom = Math.Max(0.01f, Math.Min(50f, newZoom));
@@ -510,6 +569,7 @@ internal sealed class ViewerForm : Form
 
 	private void FitToWindow()
 	{
+		EndTransition();
 		if (Img != null)
 		{
 			_fit = true;
@@ -540,6 +600,7 @@ internal sealed class ViewerForm : Form
 
 	private void Rotate(int degrees)
 	{
+		EndTransition();
 		if (Img != null)
 		{
 			_rotation = (_rotation + degrees + 360) % 360;
@@ -558,6 +619,7 @@ internal sealed class ViewerForm : Form
 
 	private void ToggleFullScreen()
 	{
+		EndTransition();
 		_settingBounds = true;
 		if (!_fullScreen)
 		{
@@ -593,6 +655,24 @@ internal sealed class ViewerForm : Form
 
 	protected override void OnPaint(PaintEventArgs e)
 	{
+		if (_tFrom != null && _tTo != null && _tTo.Width == base.ClientSize.Width && _tTo.Height == base.ClientSize.Height)
+		{
+			float t = _tClock.ElapsedMilliseconds / (float)Math.Max(1, _transitionMs);
+			IntPtr hdc = e.Graphics.GetHdc();
+			try
+			{
+				TransitionPainter.Draw(hdc, base.ClientSize.Width, base.ClientSize.Height, _tFrom, _tTo, _transitionKind, t, _tDir, _fullScreen ? Color.Black : Bg);
+			}
+			finally
+			{
+				e.Graphics.ReleaseHdc(hdc);
+			}
+			if (_buttonsVisible)
+			{
+				DrawButtons(e.Graphics);
+			}
+			return;
+		}
 		PaintImage(e.Graphics);
 		if (_buttonsVisible)
 		{
@@ -743,32 +823,75 @@ internal sealed class ViewerForm : Form
 		{
 			return;
 		}
-		SizeF sizeF = DisplaySize();
-		int num = Math.Max(1, (int)Math.Round(sizeF.Width));
-		int num2 = Math.Max(1, (int)Math.Round(sizeF.Height));
 		_scaled?.Dispose();
-		_scaled = new Bitmap(num, num2, PixelFormat.Format32bppPArgb);
-		using (Graphics graphics = Graphics.FromImage(_scaled))
+		// Made in the background while prefetching? Use it instead of rescaling now.
+		if (_rotation == 0 && _current.FitCopy != null && Math.Abs(_current.FitCopyZoom - _zoom) < 1E-05f)
 		{
-			using ImageAttributes imageAttributes = new ImageAttributes();
-			imageAttributes.SetWrapMode(WrapMode.TileFlipXY);
-			graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
-			graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
-			graphics.TranslateTransform((float)num / 2f, (float)num2 / 2f);
-			graphics.RotateTransform(_rotation);
-			graphics.ScaleTransform(_zoom, _zoom);
-			float num3 = img.Width;
-			float num4 = img.Height;
-			graphics.DrawImage(img, new PointF[3]
-			{
-				new PointF((0f - num3) / 2f, (0f - num4) / 2f),
-				new PointF(num3 / 2f, (0f - num4) / 2f),
-				new PointF((0f - num3) / 2f, num4 / 2f)
-			}, new RectangleF(0f, 0f, num3, num4), GraphicsUnit.Pixel, imageAttributes);
+			_scaled = _current.FitCopy;
+			_current.FitCopy = null;
+		}
+		else
+		{
+			_scaled = ImageLoader.Scaled(img, _zoom, _rotation);
 		}
 		_scaledSource = img;
 		_scaledZoom = _zoom;
 		_scaledRotation = _rotation;
+	}
+
+	// ------------------------------------------------------------------
+	// Transitions
+	// ------------------------------------------------------------------
+
+	/// <summary>The window as it would be painted now, as a GDI bitmap.</summary>
+	private GdiSurface Snapshot()
+	{
+		using (Bitmap bmp = new Bitmap(base.ClientSize.Width, base.ClientSize.Height, PixelFormat.Format32bppRgb))
+		{
+			using (Graphics g = Graphics.FromImage(bmp))
+			{
+				PaintImage(g);
+			}
+			return new GdiSurface(bmp);
+		}
+	}
+
+	private void StartTransition(GdiSurface from, int dir)
+	{
+		_tFrom = from;
+		_tTo = Snapshot();
+		_tDir = ((dir >= 0) ? 1 : (-1));
+		_tClock = System.Diagnostics.Stopwatch.StartNew();
+		timeBeginPeriod(1); // smoother timer ticks while animating
+		_tTimer.Start();
+		Invalidate();
+	}
+
+	/// <summary>Jumps to the end of a running transition (also used when the user does something else).</summary>
+	private void EndTransition()
+	{
+		if (_tFrom != null || _tTo != null)
+		{
+			_tTimer.Stop();
+			timeEndPeriod(1);
+			_tFrom?.Dispose();
+			_tTo?.Dispose();
+			_tFrom = (_tTo = null);
+			Invalidate();
+		}
+	}
+
+	private void SetTransition(TransitionKind kind)
+	{
+		EndTransition();
+		_transitionKind = kind;
+		WriteSetting("Transition", (int)kind);
+	}
+
+	private void SetTransitionSpeed(int ms)
+	{
+		_transitionMs = ms;
+		WriteSetting("TransitionMs", ms);
 	}
 
 	protected override void OnMouseDown(MouseEventArgs e)
@@ -776,6 +899,7 @@ internal sealed class ViewerForm : Form
 		base.OnMouseDown(e);
 		if (e.Button == MouseButtons.Left)
 		{
+			EndTransition();
 			int num = ButtonAt(e.Location);
 			if (num != 0)
 			{
@@ -869,7 +993,7 @@ internal sealed class ViewerForm : Form
 			Previous();
 			return true;
 		case Keys.Home:
-			_ = ShowIndex(0);
+			_ = ShowIndex(0, -1);
 			return true;
 		case Keys.End:
 			_ = ShowIndex(_files.Count - 1);
@@ -934,10 +1058,18 @@ internal sealed class ViewerForm : Form
 
 	protected override void WndProc(ref Message m)
 	{
+		// WM_NCCALCSIZE: no visible frame, the whole window is the image.
 		if (m.Msg == 131 && m.WParam != IntPtr.Zero)
 		{
 			m.Result = IntPtr.Zero;
 			return;
+		}
+		// WM_NCACTIVATE: when the window gains or loses focus, Windows repaints the (hidden)
+		// frame, which showed a title-bar strip over the image while inactive. lParam = -1
+		// tells it to handle activation without repainting the frame.
+		if (m.Msg == 134)
+		{
+			m.LParam = new IntPtr(-1);
 		}
 		base.WndProc(ref m);
 		if (m.Msg == 132 && !_fullScreen && base.WindowState == FormWindowState.Normal)
@@ -970,6 +1102,10 @@ internal sealed class ViewerForm : Form
 	protected override void OnResize(EventArgs e)
 	{
 		base.OnResize(e);
+		if (_tFrom != null)
+		{
+			EndTransition();
+		}
 		if (!_settingBounds && Img != null && base.WindowState != FormWindowState.Minimized)
 		{
 			if (_fit)
@@ -1013,10 +1149,39 @@ internal sealed class ViewerForm : Form
 		_fullItem = Item("Full screen", "F11", ToggleFullScreen);
 		_topItem = Item("Always on top", "T", ToggleTopMost);
 		_enlargeItem = Item("Enlarge small images to fit", "", ToggleEnlargeSmall);
+		ToolStripMenuItem transitions = new ToolStripMenuItem("Transition between images");
+		var kindItems = new List<(ToolStripMenuItem Item, TransitionKind Kind)>();
+		foreach (var (kind, name) in TransitionInfo.All)
+		{
+			TransitionKind k = kind;
+			ToolStripMenuItem it = new ToolStripMenuItem(name);
+			it.Click += delegate { SetTransition(k); };
+			kindItems.Add((it, kind));
+			transitions.DropDownItems.Add(it);
+		}
+		transitions.DropDownItems.Add(new ToolStripSeparator());
+		var speedItems = new List<(ToolStripMenuItem Item, int Ms)>();
+		foreach (var (ms, name) in TransitionInfo.Speeds)
+		{
+			int m = ms;
+			ToolStripMenuItem it = new ToolStripMenuItem(name);
+			it.Click += delegate { SetTransitionSpeed(m); };
+			speedItems.Add((it, ms));
+			transitions.DropDownItems.Add(it);
+		}
+		transitions.DropDownOpening += delegate
+		{
+			foreach (var (it, kind) in kindItems) it.Checked = kind == _transitionKind;
+			foreach (var (it, ms) in speedItems)
+			{
+				it.Checked = ms == _transitionMs;
+				it.Enabled = _transitionKind != TransitionKind.None;
+			}
+		};
 		ToolStripMenuItem defaults = new ToolStripMenuItem("Default image viewer");
 		defaults.DropDownItems.Add(Item("Choose file types for MinView…", "", MakeDefault));
 		defaults.DropDownItems.Add(Item("Remove MinView from Windows' app list", "", RemoveDefault));
-		_menu.Items.AddRange(new ToolStripItem[27]
+		_menu.Items.AddRange(new ToolStripItem[28]
 		{
 			_infoItem,
 			new ToolStripSeparator(),
@@ -1050,6 +1215,7 @@ internal sealed class ViewerForm : Form
 			new ToolStripSeparator(),
 			_fullItem,
 			_topItem,
+			transitions,
 			new ToolStripSeparator(),
 			Item("Copy image", "Ctrl+C", CopyImage),
 			Item("Copy file path", "", delegate
@@ -1076,7 +1242,7 @@ internal sealed class ViewerForm : Form
 			bool flag = Img != null;
 			foreach (ToolStripItem item in _menu.Items)
 			{
-				if (item is ToolStripMenuItem toolStripMenuItem && toolStripMenuItem != _infoItem && toolStripMenuItem.Text != "Open…" && toolStripMenuItem.Text != "Close" && toolStripMenuItem != defaults && toolStripMenuItem != _topItem && toolStripMenuItem != _enlargeItem)
+				if (item is ToolStripMenuItem toolStripMenuItem && toolStripMenuItem != _infoItem && toolStripMenuItem.Text != "Open…" && toolStripMenuItem.Text != "Close" && toolStripMenuItem != defaults && toolStripMenuItem != _topItem && toolStripMenuItem != _enlargeItem && toolStripMenuItem != transitions)
 				{
 					toolStripMenuItem.Enabled = _current != null && (flag || toolStripMenuItem.Text.Contains("image") || toolStripMenuItem.Text.Contains("folder") || toolStripMenuItem.Text.Contains("path") || toolStripMenuItem.Text.Contains("Delete") || toolStripMenuItem.Text.Contains("properties"));
 				}
@@ -1259,16 +1425,16 @@ internal sealed class ViewerForm : Form
 		}
 	}
 
-	private static int ReadSetting(string name)
+	private static int ReadSetting(string name, int fallback = 0)
 	{
 		try
 		{
 			using RegistryKey registryKey = Registry.CurrentUser.OpenSubKey("Software\\MinView");
-			return (registryKey?.GetValue(name) is int num) ? num : 0;
+			return (registryKey?.GetValue(name) is int num) ? num : fallback;
 		}
 		catch
 		{
-			return 0;
+			return fallback;
 		}
 	}
 
@@ -1290,6 +1456,8 @@ internal sealed class ViewerForm : Form
 		{
 			_hqTimer.Dispose();
 			_hoverTimer.Dispose();
+			EndTransition();
+			_tTimer.Dispose();
 			if (_current?.Image != null && _current.Animated)
 			{
 				ImageAnimator.StopAnimate(_current.Image, OnFrameChanged);
@@ -1307,6 +1475,12 @@ internal sealed class ViewerForm : Form
 		}
 		base.Dispose(disposing);
 	}
+
+	[DllImport("winmm.dll")]
+	private static extern uint timeBeginPeriod(uint ms);
+
+	[DllImport("winmm.dll")]
+	private static extern uint timeEndPeriod(uint ms);
 
 	[DllImport("dwmapi.dll")]
 	private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);

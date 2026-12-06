@@ -103,6 +103,29 @@ internal static class ImageLoader
 		return bitmap;
 	}
 
+	/// <summary>High-quality downscaled (and rotated) copy of an image.</summary>
+	public static Bitmap Scaled(Image img, float zoom, int rotation)
+	{
+		bool swap = rotation % 180 != 0;
+		float rw = (swap ? img.Height : img.Width) * zoom, rh = (swap ? img.Width : img.Height) * zoom;
+		int w = Math.Max(1, (int)Math.Round(rw)), h = Math.Max(1, (int)Math.Round(rh));
+		var bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+		using (var g = Graphics.FromImage(bmp))
+		using (var attrs = new ImageAttributes())
+		{
+			attrs.SetWrapMode(WrapMode.TileFlipXY); // no faint border at the edges
+			g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+			g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+			g.TranslateTransform(w / 2f, h / 2f);
+			g.RotateTransform(rotation);
+			g.ScaleTransform(zoom, zoom);
+			float iw = img.Width, ih = img.Height;
+			g.DrawImage(img, new[] { new PointF(-iw / 2, -ih / 2), new PointF(iw / 2, -ih / 2), new PointF(-iw / 2, ih / 2) },
+				new RectangleF(0, 0, iw, ih), GraphicsUnit.Pixel, attrs);
+		}
+		return bmp;
+	}
+
 	[MethodImpl(MethodImplOptions.NoInlining)]
 	private static Image LoadWithWindowsCodecs(byte[] bytes)
 	{

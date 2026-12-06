@@ -1,6 +1,6 @@
 # MinView
 
-A tiny, minimal image viewer for Windows 10/11. A single 66 KB `MinView.exe`, built on .NET Framework 4.8, which is already part of Windows, so there's nothing to install.
+A tiny, minimal image viewer for Windows 10/11. A single 80 KB `MinView.exe`, built on .NET Framework 4.8, which is already part of Windows, so there's nothing to install.
 
 - **No frame, no bars.** The window is just the image. Drag the image to move the window, and drag any edge or corner to resize it: width and height independently, with the image scaling to fit the window. Close and minimise buttons appear only when you hover over the top-right corner.
 - **Everything else is in the right-click menu.**
@@ -20,6 +20,7 @@ A tiny, minimal image viewer for Windows 10/11. A single 66 KB `MinView.exe`, bu
 | Move the window | Drag when the whole image is visible |
 | Full screen | F11, F or Enter. Esc leaves full screen. |
 | Always on top | T (remembered) |
+| Transition between images | Right-click › **Transition between images**: None, Crossfade (default), Slide, Push, Wipe, Zoom & fade or Fade through background, at Fast / Normal / Slow speed (remembered). The next image is prepared in the background, so switching doesn't stutter. |
 | Open | Ctrl+O, or drop a file on the window |
 | Copy image | Ctrl+C |
 | Delete to Recycle Bin | Del (asks first) |
