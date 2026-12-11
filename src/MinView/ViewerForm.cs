@@ -127,10 +127,9 @@ internal sealed class ViewerForm : Form
 
 	private int _tDir = 1;
 
-	private readonly Timer _tTimer = new Timer
-	{
-		Interval = 10
-	};
+	private GdiSurface _tBack;
+
+	private bool _animating;
 
 	private bool _mouseDown;
 
@@ -194,21 +193,6 @@ internal sealed class ViewerForm : Form
 		_enlargeSmall = ReadSetting("NoEnlarge") != 1;
 		_transitionKind = (TransitionKind)ReadSetting("Transition", (int)TransitionKind.Crossfade);
 		_transitionMs = ReadSetting("TransitionMs", 260);
-		_tTimer.Tick += delegate
-		{
-			if (viewerForm._tFrom == null)
-			{
-				viewerForm._tTimer.Stop();
-			}
-			else if (viewerForm._tClock.ElapsedMilliseconds >= viewerForm._transitionMs)
-			{
-				viewerForm.EndTransition();
-			}
-			else
-			{
-				viewerForm.Invalidate();
-			}
-		};
 		BuildMenu();
 		ContextMenuStrip = _menu;
 		_hqTimer.Tick += delegate
@@ -216,6 +200,7 @@ internal sealed class ViewerForm : Form
 			viewerForm._hqTimer.Stop();
 			viewerForm.BuildScaledCopy();
 			viewerForm.Invalidate();
+			viewerForm.PrepareNeighbours(); // zoom settled: get the next/previous images ready at it
 		};
 		_hoverTimer.Tick += delegate
 		{
@@ -270,18 +255,36 @@ internal sealed class ViewerForm : Form
 			Task<LoadedImage> orLoad = GetOrLoad(path);
 			LoadedImage loadedImage = ((!orLoad.IsCompleted) ? (await orLoad) : orLoad.Result);
 			LoadedImage current = loadedImage;
+			Task pending = current.PrepareTask;
+			if (pending != null && !pending.IsCompleted)
+			{
+				await pending; // a background rescale is still using it
+			}
 			if (token == _loadToken && !base.IsDisposed)
 			{
-				// Snapshot of what's on screen now, to animate from.
+				// Keep the magnification (and the spot being looked at) of the image being left.
+				bool keepZoom = Img != null && !_fit;
+				float zoom = _zoom;
+				SizeF oldSize = (Img != null) ? DisplaySize() : SizeF.Empty;
+				PointF spot = (oldSize.Width > 0f && oldSize.Height > 0f) ? new PointF(_pan.X / oldSize.Width, _pan.Y / oldSize.Height) : PointF.Empty;
+				// What's on screen now (mid-animation, if one is running), to animate from.
 				GdiSurface from = null;
 				if (_transitionKind != TransitionKind.None && _current != null && base.IsHandleCreated && base.Visible
 					&& base.WindowState != FormWindowState.Minimized && base.ClientSize.Width > 0 && base.ClientSize.Height > 0)
 				{
+					from = CaptureScreen();
 					EndTransition();
-					from = Snapshot();
 				}
 				SetCurrent(current);
 				LayoutForNewImage();
+				if (keepZoom && Img != null)
+				{
+					_fit = false;
+					_zoom = zoom;
+					SizeF newSize = DisplaySize();
+					_pan = new PointF(spot.X * newSize.Width, spot.Y * newSize.Height);
+					ClampPan();
+				}
 				BuildScaledCopy();
 				if (from != null)
 				{
@@ -292,6 +295,7 @@ internal sealed class ViewerForm : Form
 					Invalidate();
 				}
 				Prefetch();
+				PrepareNeighbours();
 			}
 		}
 	}
@@ -345,15 +349,57 @@ internal sealed class ViewerForm : Form
 		{
 			Size area = base.ClientSize;
 			bool enlarge = _enlargeSmall;
+			float fixedZoom = KeptZoom();
 			value = Task.Run(delegate
 			{
 				LoadedImage loaded = ImageLoader.Load(path);
-				loaded.PrepareFitCopy(area, enlarge); // ready-made, so showing it is instant
+				// Ready-made at the zoom it will be shown at, so showing it is instant.
+				loaded.PrepareCopy(loaded.TargetZoom(area, enlarge, fixedZoom));
 				return loaded;
 			});
 			_cache[path] = value;
 		}
 		return value;
+	}
+
+	/// <summary>The magnification the next image will be shown at, or 0 for "fit to window".</summary>
+	private float KeptZoom()
+	{
+		return (Img != null && !_fit) ? _zoom : 0f;
+	}
+
+	/// <summary>Rescales the already-loaded next/previous images in the background for the current zoom.</summary>
+	private void PrepareNeighbours()
+	{
+		int count = _files.Count;
+		if (count < 2)
+		{
+			return;
+		}
+		Size area = base.ClientSize;
+		bool enlarge = _enlargeSmall;
+		float fixedZoom = KeptZoom();
+		foreach (string path in new[] { _files[(_index + 1) % count], _files[(_index - 1 + count) % count] })
+		{
+			if (!_cache.TryGetValue(path, out var task) || task.Status != TaskStatus.RanToCompletion)
+			{
+				continue;
+			}
+			LoadedImage li = task.Result;
+			if (li == _current || li.Image == null || li.Animated || (li.PrepareTask != null && !li.PrepareTask.IsCompleted))
+			{
+				continue;
+			}
+			float zoom = li.TargetZoom(area, enlarge, fixedZoom);
+			if (zoom >= 0.999f || li.HasCopyFor(zoom))
+			{
+				continue;
+			}
+			li.PrepareTask = Task.Run(delegate
+			{
+				li.PrepareCopy(zoom);
+			});
+		}
 	}
 
 	private void Prefetch()
@@ -655,21 +701,19 @@ internal sealed class ViewerForm : Form
 
 	protected override void OnPaint(PaintEventArgs e)
 	{
-		if (_tFrom != null && _tTo != null && _tTo.Width == base.ClientSize.Width && _tTo.Height == base.ClientSize.Height)
+		if (TransitionReady())
 		{
-			float t = _tClock.ElapsedMilliseconds / (float)Math.Max(1, _transitionMs);
+			int w = base.ClientSize.Width;
+			int h = base.ClientSize.Height;
+			DrawTransitionFrame(BackBuffer(w, h), withButtons: true);
 			IntPtr hdc = e.Graphics.GetHdc();
 			try
 			{
-				TransitionPainter.Draw(hdc, base.ClientSize.Width, base.ClientSize.Height, _tFrom, _tTo, _transitionKind, t, _tDir, _fullScreen ? Color.Black : Bg);
+				TransitionPainter.Copy(hdc, _tBack, w, h);
 			}
 			finally
 			{
 				e.Graphics.ReleaseHdc(hdc);
-			}
-			if (_buttonsVisible)
-			{
-				DrawButtons(e.Graphics);
 			}
 			return;
 		}
@@ -825,15 +869,7 @@ internal sealed class ViewerForm : Form
 		}
 		_scaled?.Dispose();
 		// Made in the background while prefetching? Use it instead of rescaling now.
-		if (_rotation == 0 && _current.FitCopy != null && Math.Abs(_current.FitCopyZoom - _zoom) < 1E-05f)
-		{
-			_scaled = _current.FitCopy;
-			_current.FitCopy = null;
-		}
-		else
-		{
-			_scaled = ImageLoader.Scaled(img, _zoom, _rotation);
-		}
+		_scaled = ((_rotation == 0) ? _current.TakeCopy(_zoom) : null) ?? ImageLoader.Scaled(img, _zoom, _rotation);
 		_scaledSource = img;
 		_scaledZoom = _zoom;
 		_scaledRotation = _rotation;
@@ -856,27 +892,131 @@ internal sealed class ViewerForm : Form
 		}
 	}
 
+	/// <summary>Exactly what's on screen now: the current animation frame if one is running, otherwise the image.</summary>
+	private GdiSurface CaptureScreen()
+	{
+		if (!TransitionReady())
+		{
+			return Snapshot();
+		}
+		using (Bitmap bmp = new Bitmap(base.ClientSize.Width, base.ClientSize.Height, PixelFormat.Format32bppRgb))
+		{
+			GdiSurface surface = new GdiSurface(bmp);
+			DrawTransitionFrame(surface.Dc, withButtons: false);
+			return surface;
+		}
+	}
+
+	private bool TransitionReady()
+	{
+		if (_tFrom != null && _tTo != null && _tTo.Width == base.ClientSize.Width && _tTo.Height == base.ClientSize.Height)
+		{
+			return _tFrom.Width == _tTo.Width && _tFrom.Height == _tTo.Height;
+		}
+		return false;
+	}
+
 	private void StartTransition(GdiSurface from, int dir)
 	{
 		_tFrom = from;
 		_tTo = Snapshot();
 		_tDir = ((dir >= 0) ? 1 : (-1));
+		if (!TransitionReady())
+		{
+			EndTransition();
+			return;
+		}
 		_tClock = System.Diagnostics.Stopwatch.StartNew();
-		timeBeginPeriod(1); // smoother timer ticks while animating
-		_tTimer.Start();
-		Invalidate();
+		if (!_animating)
+		{
+			_animating = true;
+			timeBeginPeriod(1);
+			Application.Idle += AnimateWhileIdle;
+		}
+		RenderTransitionFrame();
+	}
+
+	/// <summary>Draws animation frames whenever there's no input to handle, one per screen
+	/// refresh (DwmFlush waits for the next one), straight to the window.</summary>
+	private void AnimateWhileIdle(object sender, EventArgs e)
+	{
+		while (_animating && !base.IsDisposed && !PeekMessage(out _, IntPtr.Zero, 0, 0, 0))
+		{
+			if (!TransitionReady() || _tClock.ElapsedMilliseconds >= _transitionMs)
+			{
+				EndTransition();
+				break;
+			}
+			RenderTransitionFrame();
+			if (DwmFlush() != 0)
+			{
+				System.Threading.Thread.Sleep(4); // no desktop compositor: pace by time instead
+			}
+		}
+	}
+
+	private void RenderTransitionFrame()
+	{
+		if (!TransitionReady() || !base.IsHandleCreated)
+		{
+			return;
+		}
+		int w = base.ClientSize.Width;
+		int h = base.ClientSize.Height;
+		DrawTransitionFrame(BackBuffer(w, h), withButtons: true);
+		IntPtr dc = GetDC(base.Handle);
+		try
+		{
+			TransitionPainter.Copy(dc, _tBack, w, h);
+		}
+		finally
+		{
+			ReleaseDC(base.Handle, dc);
+		}
+	}
+
+	/// <summary>The frame is built off-screen, then shown in one copy, so it never appears half-drawn.</summary>
+	private IntPtr BackBuffer(int w, int h)
+	{
+		if (_tBack == null || _tBack.Width != w || _tBack.Height != h)
+		{
+			_tBack?.Dispose();
+			using (Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppRgb))
+			{
+				_tBack = new GdiSurface(bmp);
+			}
+		}
+		return _tBack.Dc;
+	}
+
+	private void DrawTransitionFrame(IntPtr dc, bool withButtons)
+	{
+		float t = _tClock.ElapsedMilliseconds / (float)Math.Max(1, _transitionMs);
+		TransitionPainter.Draw(dc, base.ClientSize.Width, base.ClientSize.Height, _tFrom, _tTo, _transitionKind, t, _tDir, _fullScreen ? Color.Black : Bg);
+		if (withButtons && _buttonsVisible)
+		{
+			using (Graphics g = Graphics.FromHdc(dc))
+			{
+				DrawButtons(g);
+			}
+		}
 	}
 
 	/// <summary>Jumps to the end of a running transition (also used when the user does something else).</summary>
 	private void EndTransition()
 	{
-		if (_tFrom != null || _tTo != null)
+		if (_animating)
 		{
-			_tTimer.Stop();
+			_animating = false;
+			Application.Idle -= AnimateWhileIdle;
 			timeEndPeriod(1);
+		}
+		if (_tFrom != null || _tTo != null || _tBack != null)
+		{
 			_tFrom?.Dispose();
 			_tTo?.Dispose();
-			_tFrom = (_tTo = null);
+			_tBack?.Dispose();
+			_tFrom = (_tTo = (_tBack = null));
 			Invalidate();
 		}
 	}
@@ -1457,7 +1597,6 @@ internal sealed class ViewerForm : Form
 			_hqTimer.Dispose();
 			_hoverTimer.Dispose();
 			EndTransition();
-			_tTimer.Dispose();
 			if (_current?.Image != null && _current.Animated)
 			{
 				ImageAnimator.StopAnimate(_current.Image, OnFrameChanged);
@@ -1481,6 +1620,30 @@ internal sealed class ViewerForm : Form
 
 	[DllImport("winmm.dll")]
 	private static extern uint timeEndPeriod(uint ms);
+
+	[DllImport("dwmapi.dll")]
+	private static extern int DwmFlush();
+
+	[DllImport("user32.dll")]
+	private static extern bool PeekMessage(out NativeMsg msg, IntPtr hWnd, uint min, uint max, uint remove);
+
+	[DllImport("user32.dll")]
+	private static extern IntPtr GetDC(IntPtr hWnd);
+
+	[DllImport("user32.dll")]
+	private static extern int ReleaseDC(IntPtr hWnd, IntPtr dc);
+
+	[StructLayout(LayoutKind.Sequential)]
+	private struct NativeMsg
+	{
+		public IntPtr hwnd;
+		public uint message;
+		public IntPtr wParam;
+		public IntPtr lParam;
+		public uint time;
+		public int x;
+		public int y;
+	}
 
 	[DllImport("dwmapi.dll")]
 	private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);

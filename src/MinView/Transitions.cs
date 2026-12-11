@@ -122,6 +122,9 @@ internal static class TransitionPainter
 		}
 	}
 
+	/// <summary>Copies a whole surface onto a DC.</summary>
+	public static void Copy(IntPtr hdc, GdiSurface s, int w, int h) => BitBlt(hdc, 0, 0, w, h, s.Dc, 0, 0, SRCCOPY);
+
 	private static float Ease(float t) => t * t * (3f - 2f * t);
 
 	private static void Blit(IntPtr hdc, GdiSurface s, int x, int w, int h)

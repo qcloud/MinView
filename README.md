@@ -9,7 +9,7 @@ A tiny, minimal image viewer for Windows 10/11. A single 80 KB `MinView.exe`, bu
 
 | Action | How |
 |---|---|
-| Next / previous image in the folder | **→ / ←**. Always, even when zoomed, and wraps around at the ends. Also Page Down / Page Up, Space / Backspace. |
+| Next / previous image in the folder | **→ / ←**. Always, even when zoomed, and wraps around at the ends. Also Page Down / Page Up, Space / Backspace. If you've zoomed in or out, the next image opens at the **same magnification**, showing the same part of the picture (handy for comparing photos). In fit mode, each image is fitted to the window. |
 | First / last image | Home / End |
 | Zoom | **Mouse wheel**, zooming around the cursor. Also + / − or ↑ / ↓. |
 | Fit ⇄ actual size (100%) | **Double-click**, zooming at the clicked point |
@@ -20,7 +20,7 @@ A tiny, minimal image viewer for Windows 10/11. A single 80 KB `MinView.exe`, bu
 | Move the window | Drag when the whole image is visible |
 | Full screen | F11, F or Enter. Esc leaves full screen. |
 | Always on top | T (remembered) |
-| Transition between images | Right-click › **Transition between images**: None, Crossfade (default), Slide, Push, Wipe, Zoom & fade or Fade through background, at Fast / Normal / Slow speed (remembered). The next image is prepared in the background, so switching doesn't stutter. |
+| Transition between images | Right-click › **Transition between images**: None, Crossfade (default), Slide, Push, Wipe, Zoom & fade or Fade through background, at Fast / Normal / Slow speed (remembered). Animations are drawn in step with your screen's refresh, and pressing an arrow mid-animation carries on smoothly from where it is. The next image is prepared in the background at the size it will be shown, so switching doesn't stutter. |
 | Open | Ctrl+O, or drop a file on the window |
 | Copy image | Ctrl+C |
 | Delete to Recycle Bin | Del (asks first) |
